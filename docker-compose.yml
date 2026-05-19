@@ -1,0 +1,133 @@
+# Local self-hosting stack for happy-server
+# Usage:
+#   docker compose build
+#   docker compose up -d
+# Server will be reachable at http://localhost:3000 (container listens on 3005).
+# HANDY_MASTER_SECRET is read from the .env file (gitignored).
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: handy
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d handy"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # MinIO console
+    volumes:
+      - miniodata:/data
+    restart: unless-stopped
+
+  # One-shot: create the bucket and make it publicly downloadable
+  # (happy-server's loadFiles() throws on startup if the bucket is missing).
+  createbuckets:
+    image: minio/mc
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      until /usr/bin/mc alias set local http://minio:9000 minioadmin minioadmin; do echo 'waiting for minio...'; sleep 2; done;
+      /usr/bin/mc mb -p local/happy || true;
+      /usr/bin/mc anonymous set download local/happy;
+      echo 'minio bucket ready';
+      "
+    restart: "no"
+
+  # One-shot: apply Prisma migrations before the server starts.
+  migrate:
+    build: .
+    image: happy-server:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/handy
+    command: ["npx", "prisma", "migrate", "deploy"]
+    restart: "no"
+
+  happy-server:
+    build: .
+    image: happy-server:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      createbuckets:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: production
+      PORT: "3005"
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/handy
+      REDIS_URL: redis://redis:6379
+      HANDY_MASTER_SECRET: ${HANDY_MASTER_SECRET:?set HANDY_MASTER_SECRET in .env}
+      S3_HOST: minio
+      S3_PORT: "9000"
+      S3_USE_SSL: "false"
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_BUCKET: happy
+      # Local default; override in .env with the Cloudflare files subdomain
+      # e.g. S3_PUBLIC_URL=https://files.yourdomain.com/happy
+      S3_PUBLIC_URL: ${S3_PUBLIC_URL:-http://localhost:9000/happy}
+      METRICS_ENABLED: "true"
+      METRICS_PORT: "9090"
+    ports:
+      - "3000:3005"   # clients use http://localhost:3000
+      - "9090:9090"   # Prometheus metrics
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:3005/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  # Cloudflare Tunnel — exposes the stack publicly over HTTPS without opening
+  # any inbound firewall port. Disabled by default; enable with:
+  #   docker compose --profile tunnel up -d
+  # Requires TUNNEL_TOKEN in .env (from the Cloudflare Zero Trust dashboard).
+  # Public hostnames are configured in the dashboard and must point to the
+  # in-network service addresses:
+  #   api.<domain>   -> HTTP  happy-server:3005
+  #   files.<domain> -> HTTP  minio:9000
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on:
+      - happy-server
+      - minio
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  miniodata:
